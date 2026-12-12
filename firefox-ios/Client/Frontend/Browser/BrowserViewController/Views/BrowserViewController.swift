@@ -146,15 +146,7 @@ class BrowserViewController: UIViewController,
 
     // MARK: Lazy loading UI elements
     private var documentLoadingView: TemporaryDocumentLoadingView?
-    private lazy var quickAnswersReturnPillPresenter: QuickAnswersReturnPillPresenter? = {
-        guard featureFlagsProvider.isEnabled(.quickAnswers),
-              featureFlagsProvider.isEnabled(.quickAnswersReturnToAnswer) else { return nil }
-        return QuickAnswersReturnPillPresenter(
-            hostView: view,
-            anchorView: bottomContentStackView,
-            overlayState: overlayManager
-        )
-    }()
+    private var quickAnswersReturnPillPresenter: QuickAnswersReturnPillPresenter?
 
     /// Set on background if the VPN is running
     private var shouldShowVPNStatusPill = false
@@ -1137,7 +1129,51 @@ class BrowserViewController: UIViewController,
         }
 
         dismissModalsIfStartAtHome()
-        addressToolbarContainer.isHidden = state.homepageSearchBarState.isShowingCenterSearchBar
+
+        // Center Search: Update address bar visibility
+        updateAddressBarVisibility(givenViewSize: self.view.bounds.size)
+
+        // Center Search: Start part two of the animation to move the Center Search proxy bar up to swap with the real
+        // address bar at the top of the screen. This animation has a symmetric animation in HomepageViewController.
+        if state.homepageSearchBarState.startAnimatingEmbeddedToRealAddressBarSwap {
+            // TODO: FXIOS-16914 One-shot. Trigger animation to show the real address bar (with cross fade?).
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: {
+                // TODO: FXIOS-16914 After animation completes, fire this action.
+                store.dispatch(
+                    HomepageModernAction.didFinishAnimatingEmbeddedToRealAddressBarSwap,
+                    forWindowUUID: self.windowUUID
+                )
+            })
+        }
+    }
+
+    /// Shows and hides the address bar. This is necessary for coordinating with the Center Search bar proxy embedded within
+    /// the homepage.
+    /// - Parameter viewSize: The size of the BVC view. This might be the new size of the view (if animating a rotation).
+    ///                       Otherwise, it is simply the BVC view's current `bounds.size`.
+    ///
+    /// Note: Because we are managing the webpage/homepage swap code imperatively rather than inside of Redux, it is
+    /// necessary to call this method on all imperative paths that update the content container's embedded content inside the
+    /// BVC. For the same reason, we call this on rotations (since the Center Search is only embedded in portrait).
+    private func updateAddressBarVisibility(givenViewSize viewSize: CGSize) {
+        let isCenterSearchEmbeddedInHomepage = browserViewControllerLens?.isCenterSearchEmbeddedInHomepage ?? false
+
+        // Imperative path check; the logic of what is currently embedded in the BVC's content container is not logic that
+        // has been fully migrated to Redux yet
+        let isDisplayingHomepage = contentContainer.hasHomepage
+
+        // Ideally this would live in the Lens via `CenterSearchEmbedBuilder`, but since we have imperative device rotations
+        // (i.e. no Redux events signalling orientation changes), this is a compromise for an app that's not fully on Redux.
+        let isOrientationCompatible = CenterSearchEmbedBuilder.isOrientationCompatibleWithCenterSearch(givenSize: viewSize)
+
+        let shouldHideAddressBar = isCenterSearchEmbeddedInHomepage
+                                   && isDisplayingHomepage
+                                   && isOrientationCompatible
+
+        guard addressToolbarContainer.isHidden != shouldHideAddressBar else { return }
+
+        addressToolbarContainer.isHidden = shouldHideAddressBar
+        addressToolbarContainer.accessibilityElementsHidden = shouldHideAddressBar
     }
 
     private func showToastType(toast: ToastType) {
@@ -1195,6 +1231,7 @@ class BrowserViewController: UIViewController,
         }
         #endif
 
+        setupQuickAnswersReturnPill()
         setupEssentialUI()
         subscribeToRedux()
         restoreTabsAfterVPNReconnect()
@@ -1724,6 +1761,18 @@ class BrowserViewController: UIViewController,
             legacyScrollController?.updateMinimumZoom()
             topTabsViewController?.scrollToCurrentTab(false, centerCell: false)
             searchController?.view.layoutIfNeeded()
+
+            // Center Search: Update visibility on imperative (non-Redux) device rotations
+            if CenterSearchEmbedBuilder.isOrientationCompatibleWithCenterSearch(givenSize: size) {
+                // If going from iPhone landscape -> portrait, don't animate; immediately hide the address bar because the
+                // homepage's Center Search bar will become visible
+                UIView.performWithoutAnimation {
+                    updateAddressBarVisibility(givenViewSize: size)
+                }
+            } else {
+                // If going from iPhone portrait -> landscape, animate the toolbar change
+                updateAddressBarVisibility(givenViewSize: size)
+            }
         }, completion: { [weak self] _ in
             legacyScrollController?.traitCollectionDidChange()
             legacyScrollController?.setMinimumZoom()
@@ -1996,6 +2045,7 @@ class BrowserViewController: UIViewController,
 
     func frontEmbeddedContent(_ viewController: ContentContainable) {
         contentContainer.update(content: viewController)
+        updateAddressBarVisibility(givenViewSize: self.view.bounds.size)
         updateVerticalBarBackground()
         statusBarOverlay.resetState(isHomepage: contentContainer.hasHomepage)
         updateContentContainerTopConstraint()
@@ -2014,6 +2064,8 @@ class BrowserViewController: UIViewController,
         addChild(viewController)
         viewController.willMove(toParent: self)
         contentContainer.add(content: viewController)
+        updateAddressBarVisibility(givenViewSize: self.view.bounds.size)
+
         // Forces a layout pass for the homepage to fix a Duo bug where a stale layout
         // animates when the homepage is selected after folding/unfolding the device
         if viewController is HomepageViewController {
@@ -2102,6 +2154,16 @@ class BrowserViewController: UIViewController,
     }
 
     // MARK: - Quick Answers return pill
+
+    private func setupQuickAnswersReturnPill() {
+        guard featureFlagsProvider.isEnabled(.quickAnswers),
+              featureFlagsProvider.isEnabled(.quickAnswersReturnToAnswer) else { return }
+        quickAnswersReturnPillPresenter = QuickAnswersReturnPillPresenter(
+            hostView: view,
+            anchorView: bottomContentStackView,
+            overlayState: overlayManager
+        )
+    }
 
     /// Does nothing when Quick Answers or return to answer is disabled.
     func showQuickAnswersReturnPill(
@@ -2969,10 +3031,9 @@ class BrowserViewController: UIViewController,
 
     private func handleCertificatesFromErrorPage(for type: NavigationDestination) {
         guard let errorPageURL = type.errorPageURL,
-              let originalURL = type.url,
-              let title = type.certificateTitle else {
+              let originalURL = type.url else {
             logger.log(
-                "errorPageURL, url or certificateTitle should not be nil when navigating for certificatesFromErrorPage",
+                "errorPageURL or url should not be nil when navigating for certificatesFromErrorPage",
                 level: .warning,
                 category: .coordinator
             )
@@ -2980,8 +3041,7 @@ class BrowserViewController: UIViewController,
         }
         navigationHandler?.showCertificatesFromErrorPage(
             errorPageURL: errorPageURL,
-            originalURL: originalURL,
-            title: title
+            originalURL: originalURL
         )
     }
 
@@ -3394,26 +3454,21 @@ class BrowserViewController: UIViewController,
 
         Experiments.events.recordEvent(BehavioralTargetingEvent.performedSearch)
 
-        let engineTelemetryID: String = engine.telemetryID(for: accessPoint)
-        GleanMetrics.Search
-            .counts["\(engineTelemetryID).\(SearchLocation.actionBar.rawValue)"]
-            .add()
+        searchTelemetry.recordSearchCount(engineTelemetryID: engine.telemetryID(for: accessPoint), location: .actionBar)
         searchTelemetry.shouldSetUrlTypeSearch = true
 
         finishEditingAndSubmit(searchURL, visitType: VisitType.typed, forTab: tab)
 
-        dispatchSubmitSearchTermAction(with: searchURL, searchTerm: text)
+        dispatchSubmitSearchTermAction(with: searchURL, searchTerm: text, isPrivateMode: tab.isPrivate)
     }
 
-    private func dispatchSubmitSearchTermAction(with searchURL: URL, searchTerm: String) {
+    private func dispatchSubmitSearchTermAction(with searchURL: URL, searchTerm: String, isPrivateMode: Bool) {
         guard isRecentSearchEnabled else { return }
-        let action = ToolbarAction(
-            url: searchURL,
-            searchTerm: searchTerm,
-            windowUUID: windowUUID,
-            actionType: ToolbarActionType.didSubmitSearchTerm
-        )
-        store.dispatch(action)
+
+        let action = RecentSearchModernAction.didSubmitSearchTerm(searchURL: searchURL,
+                                                                  searchTerm: searchTerm,
+                                                                  isPrivateMode: isPrivateMode)
+        store.dispatch(action, forWindowUUID: windowUUID)
     }
 
     // Extract frame information from navigation action

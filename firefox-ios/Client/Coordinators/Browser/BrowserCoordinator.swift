@@ -358,21 +358,35 @@ final class BrowserCoordinator: BaseCoordinator,
             findAndHandle(route: savedRoute)
         }
 
-        presentHardcodedOnboardingDripIfNeeded()
+        Task { @MainActor [weak self] in
+            await self?.presentHardcodedOnboardingDripIfNeeded()
+        }
     }
 
     // Presents the day-based onboarding card over the current tab
-    private func presentHardcodedOnboardingDripIfNeeded() {
+    private func presentHardcodedOnboardingDripIfNeeded() async {
         guard browserViewController.presentedViewController == nil else { return }
 
         let manager = IntroScreenManager(prefs: profile.prefs)
         guard manager.shouldUseContinuousOnboarding, !manager.shouldShowIntroScreen else { return }
 
-        let cards = OnboardingCardScheduler(prefs: profile.prefs).getDueCards()
+        let scheduler = OnboardingCardScheduler(prefs: profile.prefs)
+        let cards = scheduler.getDueCards()
         guard !cards.isEmpty else { return }
 
+        let notificationsEnabled = await NotificationManager().hasPermission()
+        let cardsToShow = cards.filter { card in
+            switch card.cardType {
+            case .notifications: return !notificationsEnabled
+            case .sync: return !profile.hasSyncableAccount()
+            }
+        }
+        guard browserViewController.presentedViewController == nil else { return }
+        scheduler.markDueCardsShown()
+        guard !cardsToShow.isEmpty else { return }
+
         let view = OnboardingFlowView(
-            cards: cards,
+            cards: cardsToShow,
             windowUUID: windowUUID,
             themeManager: themeManager,
             onAction: { [weak self] action in
@@ -394,7 +408,9 @@ final class BrowserCoordinator: BaseCoordinator,
     private func handleOnboardingCardAction(_ action: OnboardingCardButtonAction) {
         switch action {
         case .enableNotifications:
-            NotificationManager().enableNotifications()
+            Task { [applicationHelper] in
+                await NotificationManager().enableNotificationsOrOpenSettings(applicationHelper: applicationHelper)
+            }
         case .declineNotifications:
             profile.prefs.setBool(true, forKey: PrefsKeys.onboardingNotificationsDeclined)
         case .signIn:
@@ -1656,7 +1672,7 @@ final class BrowserCoordinator: BaseCoordinator,
         router.present(navController, animated: true)
     }
 
-    func showCertificatesFromErrorPage(errorPageURL: URL, originalURL: URL, title: String) {
+    func showCertificatesFromErrorPage(errorPageURL: URL, originalURL: URL) {
         guard let internalURL = InternalURL(errorPageURL),
               let certificateData = NativeErrorPageURL(internalURL: internalURL)?.certificateData else { return }
         let certificates = certificates(from: certificateData)
@@ -1665,7 +1681,6 @@ final class BrowserCoordinator: BaseCoordinator,
         let topLevelDomain = originalURL.host ?? originalURL.absoluteString
         let model = CertificatesModel(
             topLevelDomain: topLevelDomain,
-            title: title,
             URL: originalURL.absoluteString,
             certificates: certificates
         )
@@ -1673,9 +1688,8 @@ final class BrowserCoordinator: BaseCoordinator,
             with: model,
             windowUUID: windowUUID
         )
-        let navController = UINavigationController(rootViewController: certificatesController)
-        navController.modalPresentationStyle = .pageSheet
-        router.present(navController, animated: true)
+        certificatesController.modalPresentationStyle = .pageSheet
+        router.present(certificatesController, animated: true)
     }
 
     func openLearnMoreFromNativeErrorPage(url: URL) {
@@ -1716,7 +1730,10 @@ final class BrowserCoordinator: BaseCoordinator,
     }
 
     func showNativeErrorPage(_ errorPage: NativeErrorPageURL) {
-        if nativeErrorPageViewController?.errorPage == errorPage { return }
+        if let nativeErrorPageViewController, nativeErrorPageViewController.errorPage == errorPage {
+            nativeErrorPageViewController.refreshContent()
+            return
+        }
 
         let errorPageController = NativeErrorPageViewController(
             errorPage: errorPage,

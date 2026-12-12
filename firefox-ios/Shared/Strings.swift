@@ -1871,6 +1871,16 @@ extension String {
                     tableName: "NativeErrorPage",
                     value: "Proceed to Site (Risky)",
                     comment: "On error page, in the 'Advanced' section, a button to proceed with loading the suspicious site despite concerns. This is a risky/dangerous action.")
+                public static let ExpandedValue = MZLocalizedString(
+                    key: "NativeErrorPage.Security.Advanced.ExpandedValue.v163",
+                    tableName: "NativeErrorPage",
+                    value: "Expanded",
+                    comment: "On error page, VoiceOver accessibility value read for the 'Advanced' section header when the section is expanded.")
+                public static let CollapsedValue = MZLocalizedString(
+                    key: "NativeErrorPage.Security.Advanced.CollapsedValue.v163",
+                    tableName: "NativeErrorPage",
+                    value: "Collapsed",
+                    comment: "On error page, VoiceOver accessibility value read for the 'Advanced' section header when the section is collapsed.")
             }
             public enum BadCert {
                 public static let Description = MZLocalizedString(
@@ -3719,7 +3729,7 @@ extension String {
             public static let Title = MZLocalizedString(
                 key: "VPN.Onboarding.Title.v160",
                 tableName: "Onboarding",
-                value: "Try %1$@’s Built-In VPN",
+                value: "Try %1$@’s Built-in VPN",
                 comment: "Title of an onboarding card that introduces the built-in VPN. %1$@ is the app name (for example, Firefox)."
             )
 
@@ -3768,7 +3778,7 @@ extension String {
             public static let LimitBody = MZLocalizedString(
                 key: "VPN.Onboarding.LimitBody.v160",
                 tableName: "Onboarding",
-                value: "Start using it without signing in",
+                value: "Start using it without signing in.",
                 comment: "Body text below the “5 GB, Free Every Month” (VPN.Onboarding.LimitSubheading.v160) subheading on the VPN onboarding card. Explains that the user can start using the VPN without signing in to an account. “it” refers to the VPN."
             )
 
