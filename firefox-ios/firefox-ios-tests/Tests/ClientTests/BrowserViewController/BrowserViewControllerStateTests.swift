@@ -109,6 +109,19 @@ final class BrowserViewControllerStateTests: XCTestCase, StoreTestUtility {
         XCTAssertEqual(newState.displayView, .vpnConnectionFailedAlert)
     }
 
+    func testShowVPNLaunchReconnectFailedAlertAction() {
+        let initialState = createSubject()
+        let reducer = browserViewControllerReducer()
+
+        let newState = reducer.modernReducer(
+            initialState,
+            VPNAlertModernAction.showLaunchReconnectFailedAlert,
+            .XCTestDefaultUUID
+        )
+
+        XCTAssertEqual(newState.displayView, .vpnLaunchReconnectFailedAlert)
+    }
+
     func testShowVPNFailureAlertAction_forAnotherWindow_doesNotSetDisplayView() {
         let initialState = createSubject()
         let reducer = browserViewControllerReducer()
@@ -487,32 +500,8 @@ final class BrowserViewControllerStateTests: XCTestCase, StoreTestUtility {
         XCTAssertEqual(newState.navigationDestination?.url, nil)
     }
 
-    func test_didTapButtonToolbarAction_withHomepageSearch_andSearchButtonType_navigateToZeroSearch() {
-        setupStoreForSearchBar()
-        let initialState = createSubject()
-        let reducer = browserViewControllerReducer()
-
-        XCTAssertNil(initialState.navigationDestination)
-
-        let action = ToolbarMiddlewareAction(
-            buttonType: .search,
-            windowUUID: .XCTestDefaultUUID,
-            actionType: ToolbarMiddlewareActionType.didTapButton
-        )
-        let newState = reducer.legacyReducer(initialState, action)
-        let destination = newState.navigationDestination?.destination
-        switch destination {
-        case .homepageZeroSearch:
-            break
-        default:
-            XCTFail("destination is not the right type")
-        }
-
-        XCTAssertEqual(newState.navigationDestination?.url, nil)
-    }
-
     func test_didTapButtonToolbarAction_withHomepageSearch_andNoButtonType_navigateToZeroSearch() {
-        setupStoreForSearchBar()
+        setupStoreForSearchBar(isCenterSearchEnabled: true)
         let initialState = createSubject()
         let reducer = browserViewControllerReducer()
 
@@ -693,17 +682,15 @@ final class BrowserViewControllerStateTests: XCTestCase, StoreTestUtility {
 
     func getGeneralBrowserAction(selectedTabURL: URL? = nil,
                                  destinationURL: URL? = nil,
-                                 isNativeErrorPage: Bool? = nil,
                                  for actionType: GeneralBrowserActionType) -> GeneralBrowserAction {
         return  GeneralBrowserAction(selectedTabURL: selectedTabURL,
                                      destinationURL: destinationURL,
-                                     isNativeErrorPage: isNativeErrorPage,
                                      windowUUID: .XCTestDefaultUUID,
                                      actionType: actionType)
         }
 
     /// We need to set up the state for the homepage search bar in order to test method that relies on this state
-    func setupStoreForSearchBar() {
+    func setupStoreForSearchBar(isCenterSearchEnabled: Bool) {
         let initialHomepageState = HomepageState
             .reducer.legacyReducer(
                 HomepageState(windowUUID: .XCTestDefaultUUID),
@@ -712,15 +699,11 @@ final class BrowserViewControllerStateTests: XCTestCase, StoreTestUtility {
                     actionType: HomepageActionType.viewWillAppear
                 )
             )
-        let newHomepageState = HomepageState
-            .reducer.legacyReducer(
-                initialHomepageState,
-                HomepageAction(
-                    isCenterSearchEnabled: true,
-                    windowUUID: .XCTestDefaultUUID,
-                    actionType: HomepageMiddlewareActionType.configuredSearchBar
-                )
-            )
+        let newHomepageState = HomepageState.reducer.modernReducer(
+            initialHomepageState,
+            HomepageMiddlewareModernAction.didInitializeCenterSearch(isEnabled: isCenterSearchEnabled),
+            .XCTestDefaultUUID
+        )
 
         StoreTestUtilityHelper.setupStore(
             with: AppState(

@@ -15,6 +15,7 @@ import Redux
 import PDFKit
 import SummarizeKit
 import QuickAnswersKit
+import X509
 
 import enum MozillaAppServices.VisitType
 import struct MozillaAppServices.CreditCard
@@ -33,7 +34,6 @@ final class BrowserCoordinator: BaseCoordinator,
                           PrivateHomepageDelegate,
                           WindowEventCoordinator,
                           MainMenuCoordinatorDelegate,
-                          ETPCoordinatorSSLStatusDelegate,
                           SearchEngineSelectionCoordinatorDelegate,
                           TermsOfUseDelegate,
                           ShareSheetCoordinatorDelegate,
@@ -358,21 +358,35 @@ final class BrowserCoordinator: BaseCoordinator,
             findAndHandle(route: savedRoute)
         }
 
-        presentHardcodedOnboardingDripIfNeeded()
+        Task { @MainActor [weak self] in
+            await self?.presentHardcodedOnboardingDripIfNeeded()
+        }
     }
 
     // Presents the day-based onboarding card over the current tab
-    private func presentHardcodedOnboardingDripIfNeeded() {
+    private func presentHardcodedOnboardingDripIfNeeded() async {
         guard browserViewController.presentedViewController == nil else { return }
 
         let manager = IntroScreenManager(prefs: profile.prefs)
         guard manager.shouldUseContinuousOnboarding, !manager.shouldShowIntroScreen else { return }
 
-        let cards = OnboardingCardScheduler(prefs: profile.prefs).getDueCards()
+        let scheduler = OnboardingCardScheduler(prefs: profile.prefs)
+        let cards = scheduler.getDueCards()
         guard !cards.isEmpty else { return }
 
+        let notificationsEnabled = await NotificationManager().hasPermission()
+        let cardsToShow = cards.filter { card in
+            switch card.cardType {
+            case .notifications: return !notificationsEnabled
+            case .sync: return !profile.hasSyncableAccount()
+            }
+        }
+        guard browserViewController.presentedViewController == nil else { return }
+        scheduler.markDueCardsShown()
+        guard !cardsToShow.isEmpty else { return }
+
         let view = OnboardingFlowView(
-            cards: cards,
+            cards: cardsToShow,
             windowUUID: windowUUID,
             themeManager: themeManager,
             onAction: { [weak self] action in
@@ -394,7 +408,9 @@ final class BrowserCoordinator: BaseCoordinator,
     private func handleOnboardingCardAction(_ action: OnboardingCardButtonAction) {
         switch action {
         case .enableNotifications:
-            NotificationManager().enableNotifications()
+            Task { [applicationHelper] in
+                await NotificationManager().enableNotificationsOrOpenSettings(applicationHelper: applicationHelper)
+            }
         case .declineNotifications:
             profile.prefs.setBool(true, forKey: PrefsKeys.onboardingNotificationsDeclined)
         case .signIn:
@@ -420,12 +436,6 @@ final class BrowserCoordinator: BaseCoordinator,
         default:
             break
         }
-    }
-
-    // MARK: - ETPCoordinatorSSLStatusDelegate
-
-    var showHasOnlySecureContentInTrackingPanel: Bool {
-        return browserViewController.tabManager.selectedTab?.currentWebView()?.hasOnlySecureContent ?? false
     }
 
     // MARK: - Route handling
@@ -642,8 +652,7 @@ final class BrowserCoordinator: BaseCoordinator,
 
     private func showETPMenu(sourceView: UIView) {
         let enhancedTrackingProtectionCoordinator = EnhancedTrackingProtectionCoordinator(router: router,
-                                                                                          tabManager: tabManager,
-                                                                                          secureConnectionDelegate: self)
+                                                                                          tabManager: tabManager)
         enhancedTrackingProtectionCoordinator.parentCoordinator = self
         add(child: enhancedTrackingProtectionCoordinator)
         enhancedTrackingProtectionCoordinator.start(sourceView: sourceView)
@@ -737,7 +746,7 @@ final class BrowserCoordinator: BaseCoordinator,
     }
 
     func editBookmarkForCurrentTab() {
-        guard let urlString = tabManager.selectedTab?.url?.absoluteString else { return }
+        guard let urlString = tabManager.selectedTab?.url?.saveableURL.absoluteString else { return }
         browserViewController.openBookmarkEditPanel(urlString: urlString)
     }
 
@@ -1542,6 +1551,28 @@ final class BrowserCoordinator: BaseCoordinator,
         presentVPNAlert(alert)
     }
 
+    /// Reuses the session error strings for now.
+    func showVPNLaunchReconnectFailedAlert() {
+        guard vpnAlert == nil else { return }
+        let alert = UIAlertController(
+            title: .VPN.ErrorBrowsingPopup.Title,
+            message: .VPN.ErrorBrowsingPopup.Body,
+            preferredStyle: .alert
+        )
+        addVPNAlertAction(
+            to: alert,
+            title: .VPN.ErrorBrowsingPopup.Continue,
+            style: .destructive,
+            action: .launchReconnectContinueWithoutVPN
+        )
+        addVPNAlertAction(
+            to: alert,
+            title: .VPN.ErrorBrowsingPopup.CloseAllTabs,
+            action: .launchReconnectCloseAllTabs
+        )
+        presentVPNAlert(alert)
+    }
+
     private func addVPNAlertAction(
         to alert: UIAlertController,
         title: String,
@@ -1641,14 +1672,15 @@ final class BrowserCoordinator: BaseCoordinator,
         router.present(navController, animated: true)
     }
 
-    func showCertificatesFromErrorPage(errorPageURL: URL, originalURL: URL, title: String) {
-        let certificates = CertificateHelper.certificatesFromErrorURL(errorPageURL, logger: logger)
+    func showCertificatesFromErrorPage(errorPageURL: URL, originalURL: URL) {
+        guard let internalURL = InternalURL(errorPageURL),
+              let certificateData = NativeErrorPageURL(internalURL: internalURL)?.certificateData else { return }
+        let certificates = certificates(from: certificateData)
         guard !certificates.isEmpty else { return }
 
         let topLevelDomain = originalURL.host ?? originalURL.absoluteString
         let model = CertificatesModel(
             topLevelDomain: topLevelDomain,
-            title: title,
             URL: originalURL.absoluteString,
             certificates: certificates
         )
@@ -1656,9 +1688,8 @@ final class BrowserCoordinator: BaseCoordinator,
             with: model,
             windowUUID: windowUUID
         )
-        let navController = UINavigationController(rootViewController: certificatesController)
-        navController.modalPresentationStyle = .pageSheet
-        router.present(navController, animated: true)
+        certificatesController.modalPresentationStyle = .pageSheet
+        router.present(certificatesController, animated: true)
     }
 
     func openLearnMoreFromNativeErrorPage(url: URL) {
@@ -1698,17 +1729,16 @@ final class BrowserCoordinator: BaseCoordinator,
         present(navigationController)
     }
 
-    func showNativeErrorPage(overlayManager: OverlayModeManager) {
-        if nativeErrorPageViewController != nil {
-            // Already showing a native error page, the existing instance will
-            // pick up the new error state via its Redux subscription.
+    func showNativeErrorPage(_ errorPage: NativeErrorPageURL) {
+        if let nativeErrorPageViewController, nativeErrorPageViewController.errorPage == errorPage {
+            nativeErrorPageViewController.refreshContent()
             return
         }
 
         let errorPageController = NativeErrorPageViewController(
+            errorPage: errorPage,
             windowUUID: windowUUID,
-            tabManager: tabManager,
-            overlayManager: overlayManager
+            tabManager: tabManager
         )
         guard browserViewController.embedContent(errorPageController) else {
             logger.log("Unable to embed error page", level: .debug, category: .coordinator)
@@ -1998,6 +2028,16 @@ final class BrowserCoordinator: BaseCoordinator,
         let rootVC = (browserPresentedVC as? UINavigationController)?.viewControllers.first
         if rootVC === expectedCoordinator.router.rootViewController {
             action(expectedCoordinator)
+        }
+    }
+
+    private func certificates(from data: Data) -> [Certificate] {
+        do {
+            let certificate = try Certificate(derEncoded: Array(data))
+            return [certificate]
+        } catch {
+            logger.log("Failed to parse certificate from error page", level: .warning, category: .certificate)
+            return []
         }
     }
 }

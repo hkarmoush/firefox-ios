@@ -386,15 +386,39 @@ final class ToolbarMiddlewareTests: XCTestCase, StoreTestUtility {
         setIsHostedSummaryEnabled(true)
         let subject = createSubject()
 
-        let action = ToolbarMiddlewareAction(readerModeState: .active,
-                                             windowUUID: .XCTestDefaultUUID,
+        let action = ToolbarMiddlewareAction(windowUUID: .XCTestDefaultUUID,
                                              actionType: ToolbarMiddlewareActionType.loadSummaryState)
         subject.toolbarProvider.legacyMiddleware(mockStore.state, action)
 
-        XCTAssertNil(mockStore.dispatchedActions.first as? ToolbarAction)
+        XCTAssertTrue(mockStore.dispatchedActions.isEmpty)
+        XCTAssertTrue(mockStore.dispatchedModernActions.isEmpty)
     }
 
-    func testLoadSummary_dispatchesToolbarAction() throws {
+    func testLoadSummary_whenCannotSummarize_dispatchesCanSummarizeFalse() throws {
+        setIsHostedSummaryEnabled(true)
+        let expectation = XCTestExpectation(description: "Store should dispatch an action")
+        let subject = createSubject()
+        let tab = MockTab(profile: makeProfile(), windowUUID: .XCTestDefaultUUID)
+        tab.webView = MockTabWebView(tab: tab)
+        tabManager.selectedTab = tab
+        summarizerConfigFactory.returnedConfig = nil
+
+        let action = ToolbarMiddlewareAction(windowUUID: .XCTestDefaultUUID,
+                                             actionType: ToolbarMiddlewareActionType.loadSummaryState)
+        mockStore.dispatchCalled = {
+            expectation.fulfill()
+        }
+        subject.toolbarProvider.legacyMiddleware(mockStore.state, action)
+        wait(for: [expectation])
+
+        let result = try XCTUnwrap(mockStore.dispatchedModernActions.first as? ToolbarModernAction)
+        guard case let .canSummarizeDidChange(canSummarize) = result else {
+            return XCTFail("Unexpected action \(result)")
+        }
+        XCTAssertFalse(canSummarize)
+    }
+
+    func testLoadSummary_whenCanSummarize_dispatchesCanSummarizeTrue() throws {
         setIsHostedSummaryEnabled(true)
         let expectation = XCTestExpectation(description: "Store should dispatch an action")
         let subject = createSubject()
@@ -403,8 +427,7 @@ final class ToolbarMiddlewareTests: XCTestCase, StoreTestUtility {
         tabManager.selectedTab = tab
         summarizerConfigFactory.returnedConfig = .defaultConfig
 
-        let action = ToolbarMiddlewareAction(readerModeState: .active,
-                                             windowUUID: .XCTestDefaultUUID,
+        let action = ToolbarMiddlewareAction(windowUUID: .XCTestDefaultUUID,
                                              actionType: ToolbarMiddlewareActionType.loadSummaryState)
         mockStore.dispatchCalled = {
             expectation.fulfill()
@@ -412,8 +435,11 @@ final class ToolbarMiddlewareTests: XCTestCase, StoreTestUtility {
         subject.toolbarProvider.legacyMiddleware(mockStore.state, action)
         wait(for: [expectation])
 
-        let result = try XCTUnwrap(mockStore.dispatchedActions.first as? ToolbarAction)
-        XCTAssertTrue(result.canSummarize)
+        let result = try XCTUnwrap(mockStore.dispatchedModernActions.first as? ToolbarModernAction)
+        guard case let .canSummarizeDidChange(canSummarize) = result else {
+            return XCTFail("Unexpected action \(result)")
+        }
+        XCTAssertTrue(canSummarize)
     }
 
     // MARK: - ToolbarMiddlewareAction
@@ -904,84 +930,30 @@ final class ToolbarMiddlewareTests: XCTestCase, StoreTestUtility {
         XCTAssertEqual(actionType, SearchEngineSelectionMiddlewareActionType.didClearAlternativeSearchEngine)
     }
 
-    func test_didSubmitSearchTerm_withProperPayload_addsRecentSearchToHistoryStorage() {
+    // MARK: - RecentSearchModernAction
+    func test_didSubmitSearchTerm_inNormalMode_addsRecentSearchToHistoryStorage() {
         let subject = createSubject()
-        let action = ToolbarAction(
-            url: URL(string: "https://example.com")!,
+        let action = RecentSearchModernAction.didSubmitSearchTerm(
+            searchURL: URL(string: "https://example.com")!,
             searchTerm: "cookies",
-            windowUUID: windowUUID,
-            actionType: ToolbarActionType.didSubmitSearchTerm
+            isPrivateMode: false
         )
 
-        subject.toolbarProvider.legacyMiddleware(mockStore.state, action)
+        subject.toolbarProvider.modernMiddleware(mockStore.state, action, windowUUID)
+
         XCTAssertEqual(mockRecentSearchProvider.addRecentSearchCalledCount, 1)
     }
 
-    func test_didSubmitSearchTerm_withoutURL_doesNotAddRecentSearchToHistoryStorage() {
+    func test_didSubmitSearchTerm_inPrivateMode_doesNotAddRecentSearchToHistoryStorage() {
         let subject = createSubject()
-        let action = ToolbarAction(
+        let action = RecentSearchModernAction.didSubmitSearchTerm(
+            searchURL: URL(string: "https://example.com")!,
             searchTerm: "cookies",
-            windowUUID: windowUUID,
-            actionType: ToolbarActionType.didSubmitSearchTerm
+            isPrivateMode: true
         )
 
-        subject.toolbarProvider.legacyMiddleware(mockStore.state, action)
-        XCTAssertEqual(mockRecentSearchProvider.addRecentSearchCalledCount, 0)
-    }
+        subject.toolbarProvider.modernMiddleware(mockStore.state, action, windowUUID)
 
-    func test_didSubmitSearchTerm_withoutSearchTerm_doesNotAddRecentSearchToHistoryStorage() {
-        let subject = createSubject()
-        let action = ToolbarAction(
-            windowUUID: windowUUID,
-            actionType: ToolbarActionType.didSubmitSearchTerm
-        )
-
-        subject.toolbarProvider.legacyMiddleware(mockStore.state, action)
-        XCTAssertEqual(mockRecentSearchProvider.addRecentSearchCalledCount, 0)
-    }
-
-    func test_didSubmitSearchTerm_forPrivateMode_withProperPayload_addsRecentSearchToHistoryStorage() {
-        mockStore = MockStoreForMiddleware(state: setupPrivateModeAppState())
-        StoreTestUtilityHelper.setupStore(with: mockStore)
-
-        let subject = createSubject()
-        let action = ToolbarAction(
-            url: URL(string: "https://example.com")!,
-            searchTerm: "cookies",
-            windowUUID: windowUUID,
-            actionType: ToolbarActionType.didSubmitSearchTerm
-        )
-
-        subject.toolbarProvider.legacyMiddleware(mockStore.state, action)
-        XCTAssertEqual(mockRecentSearchProvider.addRecentSearchCalledCount, 0)
-    }
-
-    func test_didSubmitSearchTerm_forPrivateMode_withoutURL_doesNotAddRecentSearchToHistoryStorage() {
-        mockStore = MockStoreForMiddleware(state: setupPrivateModeAppState())
-        StoreTestUtilityHelper.setupStore(with: mockStore)
-
-        let subject = createSubject()
-        let action = ToolbarAction(
-            searchTerm: "cookies",
-            windowUUID: windowUUID,
-            actionType: ToolbarActionType.didSubmitSearchTerm
-        )
-
-        subject.toolbarProvider.legacyMiddleware(mockStore.state, action)
-        XCTAssertEqual(mockRecentSearchProvider.addRecentSearchCalledCount, 0)
-    }
-
-    func test_didSubmitSearchTerm_forPrivateMode_withoutSearchTerm_doesNotAddRecentSearchToHistoryStorage() {
-        mockStore = MockStoreForMiddleware(state: setupPrivateModeAppState())
-        StoreTestUtilityHelper.setupStore(with: mockStore)
-
-        let subject = createSubject()
-        let action = ToolbarAction(
-            windowUUID: windowUUID,
-            actionType: ToolbarActionType.didSubmitSearchTerm
-        )
-
-        subject.toolbarProvider.legacyMiddleware(mockStore.state, action)
         XCTAssertEqual(mockRecentSearchProvider.addRecentSearchCalledCount, 0)
     }
 
@@ -1121,24 +1093,6 @@ final class ToolbarMiddlewareTests: XCTestCase, StoreTestUtility {
         return FxNimbus.shared.features.hostedSummarizerFeature.with { _ in
             return HostedSummarizerFeature(enabled: isEnabled)
         }
-    }
-
-    func setupPrivateModeAppState() -> AppState {
-        var toolbarState = ToolbarState(windowUUID: windowUUID)
-        toolbarState.isPrivateMode = true
-
-        return AppState(
-            presentedComponents: PresentedComponentsState(
-                components: [
-                    .browserViewController(
-                        BrowserViewControllerState(
-                            windowUUID: windowUUID
-                        )
-                    ),
-                    .toolbar(toolbarState)
-                ]
-            )
-        )
     }
 
     func setupToolbarBottomPositionAppState() -> AppState {

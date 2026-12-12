@@ -167,15 +167,18 @@ final class BrowserScreen {
         assertBookOfMozillaPageDisplayed(timeout: timeout)
     }
 
-    /// Loads `url` and asserts `text` is in the web view, retrying once for the same reason as
-    /// `navigateToURLAndAssertMobileUserAgent` (https://github.com/mozilla-mobile/firefox-ios/issues/35933).
+    /// Loads `url` and, once loading finished (so a same-text page already in the tab can't pass), asserts `text`.
+    /// Retries once like `navigateToURLAndAssertMobileUserAgent` (https://github.com/mozilla-mobile/firefox-ios/issues/35933).
     func openURLAndAssertPageText(_ url: String, text: String, timeout: TimeInterval = TIMEOUT) {
         let pageText = sel.webViewText(text).element(in: app)
+        let reloadButton = ToolbarSelectors().RELOAD_BUTTON.element(in: app)
         openURL(url)
-        if BaseTestCase().mozWaitForElementToExist(pageText, timeout: timeout, failOnTimeout: false) {
+        if BaseTestCase().mozWaitForElementToExist(reloadButton, timeout: timeout, failOnTimeout: false),
+           BaseTestCase().mozWaitForElementToExist(pageText, timeout: timeout, failOnTimeout: false) {
             return
         }
         openURL(url)
+        BaseTestCase().mozWaitForElementToExist(reloadButton, timeout: timeout)
         BaseTestCase().mozWaitForElementToExist(pageText, timeout: timeout)
     }
 
@@ -495,6 +498,10 @@ final class BrowserScreen {
         addressBar.typeText(text)
     }
 
+    func tapKeyboardGoButton() {
+        sel.KEYBOARD_GO_BUTTON.element(in: app).waitAndTap()
+    }
+
     /// Re-submits the address bar's current URL, which reloads the page.
     func submitAddressBar() {
         XCTAssertTrue(addressBar.tapUntilKeyboardFocused(), "The address bar never got keyboard focus")
@@ -802,12 +809,14 @@ final class BrowserScreen {
         case nonSponsored
     }
 
+    /// Suggest titles come from remote data that can change at any time, so they are matched on a
+    /// stable prefix (e.g. "Wikipedia - FIFA") rather than the full title.
     /// - Parameter kind: only `.sponsored` asserts the "Sponsored" label, which is not scoped to the
     /// row, so its absence cannot be asserted without tripping on other sponsored entries.
     /// - Parameter suggestSectionExists: defaults to `shouldExist`; pass `true` when only one kind of
     /// entry is filtered out and the section itself stays.
     func assertSuggestResult(
-        title: String,
+        titlePrefix: String,
         kind: SuggestKind,
         shouldExist: Bool = true,
         suggestSectionExists: Bool? = nil,
@@ -818,28 +827,35 @@ final class BrowserScreen {
             sel.SEARCH_SETTINGS_BUTTON.element(in: app),
             timeout: timeout
         )
-        assertWebElements(shouldExist: shouldExist, app.staticTexts[title], timeout: timeout)
+        assertWebElements(
+            shouldExist: shouldExist,
+            sel.suggestResultTitle(beginningWith: titlePrefix).element(in: app),
+            timeout: timeout
+        )
 
         guard kind == .sponsored else { return }
         assertWebElements(shouldExist: shouldExist, sel.SPONSORED_LABEL.element(in: app), timeout: timeout)
     }
 
-    /// Searches for `term` and asserts the Firefox Suggest entry for `title` is offered. A suggest
-    /// query interrupted while the term is still being typed is dropped silently, hence the retyping.
-    func searchAndAssertSuggestResult(term: String, title: String, kind: SuggestKind, maxAttempts: Int = 3) {
+    /// Searches for `term` and asserts a Firefox Suggest entry whose title starts with `titlePrefix` is
+    /// offered. A suggest query interrupted while the term is still being typed is dropped silently,
+    /// hence the retyping.
+    func searchAndAssertSuggestResult(term: String, titlePrefix: String, kind: SuggestKind, maxAttempts: Int = 3) {
+        let title = sel.suggestResultTitle(beginningWith: titlePrefix).element(in: app)
         for _ in 0..<maxAttempts {
             searchFromAddressBar(term: term)
-            if app.staticTexts[title].mozWaitForElementToExist(timeout: 5, failOnTimeout: false) { break }
+            if title.mozWaitForElementToExist(timeout: 5, failOnTimeout: false) { break }
         }
-        assertSuggestResult(title: title, kind: kind)
+        assertSuggestResult(titlePrefix: titlePrefix, kind: kind)
     }
 
-    /// Asserts the non-sponsored `title` row directly follows the Firefox Suggest header, which holds
-    /// a single entry, and has no "Sponsored" description.
-    func assertNonSponsoredSuggestRowUI(title: String, timeout: TimeInterval = TIMEOUT) {
+    /// Asserts the non-sponsored row whose title starts with `titlePrefix` directly follows the Firefox
+    /// Suggest header, which holds a single entry, and has no "Sponsored" description.
+    func assertNonSponsoredSuggestRowUI(titlePrefix: String, timeout: TimeInterval = TIMEOUT) {
         let header = sel.FIREFOX_SUGGEST_HEADER.element(in: app)
-        let row = app.tables.cells.containing(.staticText, identifier: title).firstMatch
-        assertWebElements(header, row, row.staticTexts[title])
+        let title = sel.suggestResultTitle(beginningWith: titlePrefix).element(in: app)
+        let row = sel.suggestResultRow(titleBeginningWith: titlePrefix).element(in: app)
+        assertWebElements(header, row, title)
 
         // Search engine suggestions arriving late shift the table, so poll until the layout settles
         let isDirectlyBelowHeader = NSPredicate { _, _ in abs(row.frame.minY - header.frame.maxY) <= 1 }
@@ -1005,7 +1021,11 @@ final class BrowserScreen {
     }
 
     func assertCookiePageLoggedIn() {
-        BaseTestCase().mozWaitForElementToExist(app.webViews.firstMatch.staticTexts["LOGGED_IN"])
+        BaseTestCase().mozWaitForElementToExist(sel.COOKIE_STATUS_LOGGED_IN.element(in: app))
+    }
+
+    func assertCookiePageLoggedOut() {
+        BaseTestCase().mozWaitForElementToExist(sel.COOKIE_STATUS_LOGGED_OUT.element(in: app))
     }
 
     func assertCookiePageLoaded() {

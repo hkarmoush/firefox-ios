@@ -19,7 +19,7 @@ final class HomepageViewController: UIViewController,
                                     FeatureFlaggable,
                                     StoreSubscriber {
     // MARK: - Typealiases
-    typealias SubscriberStateType = HomepageState
+    typealias SubscriberStateType = HomepageLens
 
     // MARK: - ContentContainable variables
     var contentType: ContentType = .homepage
@@ -54,7 +54,7 @@ final class HomepageViewController: UIViewController,
 
     private let jumpBackInContextualHintViewController: ContextualHintViewController
     private let syncTabContextualHintViewController: ContextualHintViewController
-    private var homepageState: HomepageState
+    private var homepageLens: HomepageLens
     private var lastContentOffsetY: CGFloat = 0
     private var didFinishFirstLayout = false
     private var wallpaperTopConstraint: NSLayoutConstraint?
@@ -140,7 +140,7 @@ final class HomepageViewController: UIViewController,
             windowUUID: windowUUID
         )
 
-        homepageState = HomepageState(windowUUID: windowUUID)
+        homepageLens = HomepageLens(windowUUID: windowUUID)
         super.init(nibName: nil, bundle: nil)
 
         subscribeToRedux()
@@ -222,6 +222,9 @@ final class HomepageViewController: UIViewController,
         )
         stopCFRsTimer()
         saveVerticalScrollOffset()
+        // Close an open context menu while its cell is still in the window, so the dismissal animation
+        // doesn't target a view that is no longer in the hierarchy.
+        collectionView?.contextMenuInteraction?.dismissMenu()
     }
 
     override func viewDidDisappear(_ animated: Bool) {
@@ -231,7 +234,9 @@ final class HomepageViewController: UIViewController,
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        updateWallpaperConstraints(availableWallpaperHeight: homepageState.wallpaperState.availableWallpaperHeight)
+        updateWallpaperConstraints(
+            availableWallpaperHeight: homepageLens.homepageState.wallpaperState.availableWallpaperHeight
+        )
 
         /// FXIOS-13970: Legacy homepage layout was appearing blank on iOS 15. The root cause was from applying the diffable
         /// data source snapshot before the view had finished it's first layout pass, causing the snapshot to be ignored.
@@ -248,7 +253,7 @@ final class HomepageViewController: UIViewController,
         }
 
         let numberOfTilesPerRow = numberOfTilesPerRow(for: availableWidth)
-        guard homepageState.topSitesState.numberOfTilesPerRow != numberOfTilesPerRow else {
+        guard homepageLens.homepageState.topSitesState.numberOfTilesPerRow != numberOfTilesPerRow else {
             return
         }
 
@@ -271,6 +276,11 @@ final class HomepageViewController: UIViewController,
                 actionType: HomepageActionType.viewWillTransition
             )
         )
+
+        // Center Search: Update visibility on imperative (non-Redux) device rotations
+        coordinator.animate(alongsideTransition: { [self] context in
+            self.updateEmbeddedSearchBarVisibility(givenViewSize: size)
+        }, completion: nil)
     }
 
     // Called when the homepage is displayed to make sure it's vertical scroll position is persisted.
@@ -364,7 +374,7 @@ final class HomepageViewController: UIViewController,
         updateNewsTransitionHeaderProgress()
 
         // We only handle status bar overlay alpha if there's a wallpaper applied on the homepage
-        if homepageState.wallpaperState.wallpaperConfiguration.hasImage {
+        if homepageLens.homepageState.wallpaperState.wallpaperConfiguration.hasImage {
             let theme = themeManager.getCurrentTheme(for: windowUUID)
             statusBarScrollDelegate?.scrollViewDidScroll(
                 scrollView,
@@ -431,7 +441,7 @@ final class HomepageViewController: UIViewController,
         let uuid = windowUUID
         store.subscribe(self, transform: {
             return $0.select({ appState in
-                return HomepageState(
+                return HomepageLens(
                     appState: appState,
                     uuid: uuid
                 )
@@ -439,17 +449,46 @@ final class HomepageViewController: UIViewController,
         })
     }
 
-    func newState(state: HomepageState) {
-        wallpaperView.wallpaperState = state.wallpaperState
+    func newState(state: HomepageLens) {
+        let previousLens = self.homepageLens
+        self.homepageLens = state
 
-        // TODO: - FXIOS-13346 / FXIOS-13343 - fix collection view being reloaded all the time also when data don't change
-        // this is a quick workaround to avoid blocking the main thread by calling apply snapshot many times.
-        if homepageState != state {
-            let animatingDifferences = state.wallpaperState.availableContentHeight
-                                        == homepageState.wallpaperState.availableContentHeight
-            self.homepageState = state
+        wallpaperView.wallpaperState = state.homepageState.wallpaperState
 
-            embeddedAddressBarView.isHidden = !state.searchBarState.isShowingCenterSearchBar
+        // Center Search: Update the embedded search bar's visibility, if needed
+        updateEmbeddedSearchBarVisibility(givenViewSize: self.view.bounds.size)
+
+        // Center Search: Start part one of the animation to move the Center Search proxy bar up to swap with the real
+        // address bar at the top of the screen.
+        if state.homepageState.searchBarState.startAnimatingEmbeddedSearchBarToTop {
+            // TODO: FXIOS-16914 One-shot. Trigger animation to move the proxy bar to the top (with translation).
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: {
+                // TODO: FXIOS-16914 After animation completes, fire this action.
+                store.dispatch(
+                    HomepageModernAction.didFinishTranslatingEmbeddedCenterSearchBarToTop,
+                    forWindowUUID: self.windowUUID
+                )
+            })
+        }
+
+        // Center Search: Start part two of the animation to move the Center Search proxy bar up to swap with the real
+        // address bar at the top of the screen. This animation corresponds with a symmetric animation in the BVC.
+        if state.homepageState.searchBarState.startAnimatingEmbeddedToRealAddressBarSwap {
+            // TODO: FXIOS-16914 One-shot. Trigger animation to show the real address bar (with cross fade?).
+            // BVC already handles firing the "completed" event for the end of this animation; both BVC and Homepage part
+            // two animations should be the same duration, but if not, whichever animation is longest should fire the
+            // completed event.
+        }
+
+        /// Only refresh the snapshot if the `HomepageState` changed. Avoid reloads for unrelated Redux state updates outside
+        /// the `HomepageLens` (these can be triggered by changes in other Redux states, e.g. `ToolbarState`).
+        ///
+        /// Note: The homepage sections also change depending the `shouldEmbedCenterSearch` lens property outside the
+        /// `HomepageState`, so we check for changes there as well.
+        if previousLens.homepageState != state.homepageState
+           || previousLens.shouldEmbedCenterSearch != state.shouldEmbedCenterSearch {
+            let animatingDifferences = state.homepageState.wallpaperState.availableContentHeight
+                                       == homepageLens.homepageState.wallpaperState.availableContentHeight
 
             refreshHomepageDataSourceSnapshot(
                 animatingDifferences: animatingDifferences
@@ -457,11 +496,11 @@ final class HomepageViewController: UIViewController,
                 self?.collectionView?.layoutIfNeeded()
                 self?.updateNewsTransitionHeaderProgress()
             }
-            updateWallpaperConstraints(availableWallpaperHeight: state.wallpaperState.availableWallpaperHeight)
+            updateWallpaperConstraints(availableWallpaperHeight: state.homepageState.wallpaperState.availableWallpaperHeight)
         }
 
         // FXIOS-11523 - Trigger impression when user opens homepage view new tab + scroll to top
-        if state.telemetryState.shouldTriggerImpression {
+        if state.homepageState.telemetryState.shouldTriggerImpression {
             resetTrackedObjects()
             trackVisibleItemImpressions()
         }
@@ -489,7 +528,7 @@ final class HomepageViewController: UIViewController,
         view.addSubview(wallpaperView)
 
         let heightConstraint = wallpaperView.heightAnchor.constraint(
-            equalToConstant: homepageState.wallpaperState.availableWallpaperHeight
+            equalToConstant: homepageLens.homepageState.wallpaperState.availableWallpaperHeight
         )
         let topConstraint = wallpaperView.topAnchor.constraint(equalTo: view.topAnchor)
 
@@ -506,6 +545,20 @@ final class HomepageViewController: UIViewController,
         view.sendSubviewToBack(wallpaperView)
     }
 
+    func updateEmbeddedSearchBarVisibility(givenViewSize viewSize: CGSize) {
+        let shouldEmbedCenterSearch = homepageLens.shouldEmbedCenterSearch
+
+        // Ideally this would live in the Lens via `CenterSearchEmbedBuilder`, but since we have imperative device rotations
+        // (i.e. no Redux events signalling orientation changes), this is a compromise for an app that's not fully on Redux.
+        let isOrientationCompatible = CenterSearchEmbedBuilder.isOrientationCompatibleWithCenterSearch(givenSize: viewSize)
+
+        let isShowingCenterSearch = shouldEmbedCenterSearch
+                                    && isOrientationCompatible
+
+        embeddedAddressBarView.isHidden = !isShowingCenterSearch
+        embeddedAddressBarView.accessibilityElementsHidden = !isShowingCenterSearch
+    }
+
     private func updateWallpaperConstraints(availableWallpaperHeight: CGFloat) {
         guard let window = view.window else {
             wallpaperHeightConstraint?.constant = availableWallpaperHeight
@@ -516,7 +569,10 @@ final class HomepageViewController: UIViewController,
         // Shift up by the homepage view's window offset so wallpaper stays anchored to window top.
         let viewTopOffset = view.convert(CGPoint.zero, to: window).y
         // Height is authoritative from state and already includes the window-relative content offset.
-        wallpaperHeightConstraint?.constant = availableWallpaperHeight
+        // With custom wallpapers enabled, the wallpaper expands to the full window height for a better UX.
+        wallpaperHeightConstraint?.constant = featureFlagsProvider.isEnabled(.customWallpapers)
+            ? window.bounds.height
+            : availableWallpaperHeight
         wallpaperTopConstraint?.constant = -viewTopOffset
     }
 
@@ -544,10 +600,10 @@ final class HomepageViewController: UIViewController,
         NSLayoutConstraint.activate(
             [
                 embeddedAddressBarView.leadingAnchor.constraint(
-                    equalTo: view.leadingAnchor,
+                    equalTo: view.safeAreaLayoutGuide.leadingAnchor,
                     constant: HomepageSectionLayoutProvider.UX.standardInset
                 ),
-                view.trailingAnchor.constraint(
+                view.safeAreaLayoutGuide.trailingAnchor.constraint(
                     equalTo: embeddedAddressBarView.trailingAnchor,
                     constant: HomepageSectionLayoutProvider.UX.standardInset
                 ),
@@ -872,10 +928,10 @@ final class HomepageViewController: UIViewController,
         let transitionEnabled = isNewsTransitionEnabled()
         newsTransitionHeaderCell.configure(
             sectionHeaderConfiguration: SectionHeaderConfiguration.merino,
-            textColor: homepageState.wallpaperState.wallpaperConfiguration.textColor,
+            textColor: homepageLens.homepageState.wallpaperState.wallpaperConfiguration.textColor,
             theme: currentTheme,
             transitionEnabled: transitionEnabled,
-            categories: homepageState.merinoState.availableCategories,
+            categories: homepageLens.homepageState.merinoState.availableCategories,
             selectedNewsfeedCategoryID: currentHomepageTabState.selectedNewsfeedCategoryID,
             newsfeedCategoryPickerOffsetX: currentHomepageTabState.newsfeedCategoryPickerOffsetX,
             onCategoryPickerScroll: { [weak self] offsetX in
@@ -950,11 +1006,14 @@ final class HomepageViewController: UIViewController,
         guard let headerView = getNewsTransitionHeader()  else { return }
         headerView.setTransitionEnabled(transitionEnabled)
         headerView.setTransitionProgress(transitionProgress)
-        headerView.setEmbeddedAddressBarOffset(embeddedAddressBarOverlap(with: headerView))
+        headerView.setEmbeddedAddressBarOffset(
+            embeddedAddressBarOverlap(with: headerView)
+        )
     }
 
     private func embeddedAddressBarOverlap(with headerView: UIView) -> CGFloat {
-        guard homepageState.searchBarState.isShowingCenterSearchBar,
+        // Center Search can affect the visibility of `embeddedAddressBarView`, so check its computed visibility here first
+        guard !embeddedAddressBarView.isHidden,
               embeddedAddressBarView.superview != nil
         else { return 0 }
 
@@ -1196,7 +1255,10 @@ final class HomepageViewController: UIViewController,
     }
 
     private func dispatchOpenPocketAction(at index: Int, actionType: ActionType) {
-        let config = OpenPocketTelemetryConfig(isZeroSearch: homepageState.telemetryState.isZeroSearch, position: index)
+        let config = OpenPocketTelemetryConfig(
+            isZeroSearch: homepageLens.homepageState.telemetryState.isZeroSearch,
+            position: index
+        )
         store.dispatch(
             MerinoAction(
                 telemetryConfig: config,
@@ -1208,7 +1270,7 @@ final class HomepageViewController: UIViewController,
 
     private func dispatchTopSitesAction(at index: Int, config: TopSiteConfiguration, actionType: ActionType) {
         let config = TopSitesTelemetryConfig(
-            isZeroSearch: homepageState.telemetryState.isZeroSearch,
+            isZeroSearch: homepageLens.homepageState.telemetryState.isZeroSearch,
             position: index,
             topSiteConfiguration: config
         )
@@ -1280,8 +1342,15 @@ final class HomepageViewController: UIViewController,
 
     private func refreshHomepageDataSourceSnapshot(animatingDifferences: Bool = true,
                                                    completion: (() -> Void)? = nil) {
+        // Ideally this would live in the Lens via `CenterSearchEmbedBuilder`, but since we have imperative device rotations
+        // (i.e. no Redux events signalling orientation changes), this is a compromise for an app that's not fully on Redux.
+        let isOrientationCompatible = CenterSearchEmbedBuilder.isOrientationCompatibleWithCenterSearch(
+            givenSize: self.view.bounds.size
+        )
+
         dataSource?.updateSnapshot(
-            state: homepageState,
+            lens: homepageLens,
+            isOrientationCompatibleWithCenterSearch: isOrientationCompatible,
             selectedNewsfeedCategoryID: currentHomepageTabState.selectedNewsfeedCategoryID,
             jumpBackInDisplayConfig: getJumpBackInDisplayConfig(),
             showiPadSetup: shouldUseiPadSetup(),
@@ -1407,10 +1476,8 @@ final class HomepageViewController: UIViewController,
             )
         case .searchBar:
             dispatchDidSelectCardItemAction(with: item)
-            dispatchNavigationBrowserAction(
-                with: NavigationDestination(.homepageZeroSearch),
-                actionType: NavigationBrowserActionType.tapOnHomepageSearchBar
-            )
+            // Center Search: Start animating the proxy center search bar up to replace the real address bar.
+             store.dispatch(HomepageModernAction.didTapEmbeddedCenterSearchBar, forWindowUUID: windowUUID)
         case .jumpBackIn(let config):
             guard let tab = tabManager.getTabForUUID(uuid: config.tabUUID) else {
                 logger.log(
@@ -1473,6 +1540,8 @@ final class HomepageViewController: UIViewController,
         }
 
         let view = topSiteCell.rootContainer
+        // `UITargetedPreview(view:)` throws if the view isn't in a window.
+        guard view.window != nil else { return nil }
         let parameters = UIPreviewParameters()
         parameters.visiblePath = topSiteCell.contextMenuPreviewPath
         return UITargetedPreview(view: view, parameters: parameters)
@@ -1490,6 +1559,19 @@ final class HomepageViewController: UIViewController,
         else { return nil }
 
         return UIContextMenuConfiguration(identifier: indexPath as NSCopying, previewProvider: nil) { _ in menu }
+    }
+
+    /// Called instead of the single-item method on iOS 16+. Empty `indexPaths` means empty space was long pressed.
+    @available(iOS 16.0, *)
+    func collectionView(_ collectionView: UICollectionView,
+                        contextMenuConfigurationForItemsAt indexPaths: [IndexPath],
+                        point: CGPoint) -> UIContextMenuConfiguration? {
+        guard let indexPath = indexPaths.first else {
+            guard featureFlagsProvider.isEnabled(.customWallpapers) else { return nil }
+            let menu = nativeMenuHelper.emptySpaceMenu()
+            return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in menu }
+        }
+        return self.collectionView(collectionView, contextMenuConfigurationForItemAt: indexPath, point: point)
     }
 
     private func presentAddShortcutAlert() {
@@ -1608,7 +1690,10 @@ final class HomepageViewController: UIViewController,
 
     private func prepareJumpBackInContextualHint(onView headerView: LabelButtonHeaderCell) {
         guard jumpBackInContextualHintViewController.shouldPresentHint(),
-              dataSource?.snapshot().sectionIdentifiers.contains(.messageCard) == nil
+              dataSource?.snapshot().sectionIdentifiers.contains(where: {
+                  if case .messageCard = $0 { return true }
+                  return false
+              }) == nil
         else { return }
 
         jumpBackInContextualHintViewController.configure(
@@ -1640,7 +1725,7 @@ final class HomepageViewController: UIViewController,
     }
 
     private var canContextHintBePresented: Bool {
-        return presentedViewController == nil && homepageState.telemetryState.isZeroSearch
+        return presentedViewController == nil && homepageLens.homepageState.telemetryState.isZeroSearch
     }
 
     @objc

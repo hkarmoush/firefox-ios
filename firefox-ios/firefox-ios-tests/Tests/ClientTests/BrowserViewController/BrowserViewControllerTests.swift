@@ -139,14 +139,16 @@ class BrowserViewControllerTests: XCTestCase, StoreTestUtility {
         let actionType = try XCTUnwrap(actionCalled.actionType as? GeneralBrowserActionType)
 
         XCTAssertEqual(mockStore.dispatchedActions.count, 4)
-        XCTAssertEqual(mockStore.dispatchedModernActions.count, 1)
+        XCTAssertEqual(mockStore.dispatchedModernActions.count, 2)
         XCTAssertEqual(actionType, GeneralBrowserActionType.didSelectedTabChangeToHomepage)
     }
 
-    func testUpdateReaderModeState_whenSummarizeFeatureOn_dispatchesToolbarMiddlewareAction() throws {
-        setIsHostedSummarizerEnabled(true)
+    func testUpdateReaderModeState_whenSummarizeFeatureOn_dispatchesReaderModeStateAndLoadSummaryState() throws {
         let expectation = XCTestExpectation(description: "expect mock store to dispatch an action")
-        let subject = createSubject()
+        expectation.expectedFulfillmentCount = 2
+        let nimbusUtils = MockSummarizerNimbusUtils()
+        nimbusUtils.isToolbarButtonEnabled = true
+        let subject = createSubject(summarizerNimbusUtils: nimbusUtils)
         let tab = MockTab(profile: profile, windowUUID: .XCTestDefaultUUID)
         tab.webView = MockTabWebView(tab: tab)
 
@@ -156,8 +158,44 @@ class BrowserViewControllerTests: XCTestCase, StoreTestUtility {
         subject.updateReaderModeState(for: tab, readerModeState: .active)
         wait(for: [expectation])
 
+        XCTAssertEqual(mockStore.dispatchedModernActions.count, 1)
+        XCTAssertEqual(mockStore.dispatchedActions.count, 1)
+
+        let modernAction = try XCTUnwrap(mockStore.dispatchedModernActions.first as? ToolbarModernAction)
+        guard case .readerModeStateDidChange(.active) = modernAction else {
+            return XCTFail("Unexpected action \(modernAction)")
+        }
+
         let action = try XCTUnwrap(mockStore.dispatchedActions.first as? ToolbarMiddlewareAction)
-        XCTAssertEqual(action.readerModeState, .active)
+        XCTAssertEqual(action.actionType as? ToolbarMiddlewareActionType, .loadSummaryState)
+    }
+
+    func testUpdateReaderModeState_whenSummarizeFeatureOff_dispatchesReaderModeStateAndCanSummarizeFalse() throws {
+        let expectation = XCTestExpectation(description: "expect mock store to dispatch an action")
+        expectation.expectedFulfillmentCount = 2
+        let nimbusUtils = MockSummarizerNimbusUtils()
+        nimbusUtils.isToolbarButtonEnabled = false
+        let subject = createSubject(summarizerNimbusUtils: nimbusUtils)
+        let tab = MockTab(profile: profile, windowUUID: .XCTestDefaultUUID)
+
+        mockStore.dispatchCalled = {
+            expectation.fulfill()
+        }
+        subject.updateReaderModeState(for: tab, readerModeState: .active)
+        wait(for: [expectation])
+
+        XCTAssertTrue(mockStore.dispatchedActions.isEmpty)
+        XCTAssertEqual(mockStore.dispatchedModernActions.count, 2)
+
+        let readerModeAction = try XCTUnwrap(mockStore.dispatchedModernActions.first as? ToolbarModernAction)
+        guard case .readerModeStateDidChange(.active) = readerModeAction else {
+            return XCTFail("Unexpected action \(readerModeAction)")
+        }
+
+        let canSummarizeAction = try XCTUnwrap(mockStore.dispatchedModernActions.last as? ToolbarModernAction)
+        guard case .canSummarizeDidChange(false) = canSummarizeAction else {
+            return XCTFail("Unexpected action \(canSummarizeAction)")
+        }
     }
 
     func testSearchEnginesDidUpdate_dispatchesSearchEngineDidChangeAction() throws {
@@ -168,22 +206,6 @@ class BrowserViewControllerTests: XCTestCase, StoreTestUtility {
         let action = try XCTUnwrap(mockStore.dispatchedModernActions.first as? SearchSettingsModernAction)
         XCTAssertEqual(action, .searchEngineDidChange)
     }
-
-    // TODO(FXIOS-13126): Fix and uncomment this test
-//    func testUpdateReaderModeState_whenSummarizeFeatureOff_dispatchesToolbarAction() throws {
-//        let expectation = XCTestExpectation(description: "expect mock store to dispatch an action")
-//        let subject = createSubject()
-//        let tab = MockTab(profile: profile, windowUUID: .XCTestDefaultUUID)
-//
-//        mockStore.dispatchCalled = {
-//            expectation.fulfill()
-//        }
-//        subject.updateReaderModeState(for: tab, readerModeState: .active)
-//        wait(for: [expectation])
-//
-//        let action = try XCTUnwrap(mockStore.dispatchedActions.first as? ToolbarMiddlewareAction)
-//        XCTAssertEqual(action.readerModeState, .active)
-//    }
 
     func testHandle_withoutURL_withSelectedTab_notRestoring_opensBlankNewTab_ifTabHasURL_and_isNotHomepage() {
         let mockBVC = MockBrowserViewController(profile: profile, tabManager: tabManager)
@@ -374,33 +396,9 @@ class BrowserViewControllerTests: XCTestCase, StoreTestUtility {
         )
         let lens = BrowserViewControllerLens(
             browserViewControllerState: newState,
-            homepageSearchBarState: SearchBarState(windowUUID: .XCTestDefaultUUID)
-        )
-        subject.newState(state: lens)
-
-        let actionCalled = try XCTUnwrap(
-            mockStore.dispatchedActions.first(where: { $0 is GeneralBrowserAction }) as? GeneralBrowserAction
-        )
-        let actionType = try XCTUnwrap(actionCalled.actionType as? GeneralBrowserActionType)
-        XCTAssertEqual(actionType, GeneralBrowserActionType.enteredZeroSearchScreen)
-        XCTAssertEqual(actionCalled.windowUUID, .XCTestDefaultUUID)
-    }
-
-    func test_didTapButtonToolbarAction_withHomepageSearch_andSearchButtonType_triggersGeneralBrowserAction() throws {
-        setupStoreForSearchBar()
-        let subject = createSubject()
-
-        let newState = BrowserViewControllerState.reducer.legacyReducer(
-            BrowserViewControllerState(windowUUID: .XCTestDefaultUUID),
-            ToolbarMiddlewareAction(
-                buttonType: .search,
-                windowUUID: .XCTestDefaultUUID,
-                actionType: ToolbarMiddlewareActionType.didTapButton
-            )
-        )
-        let lens = BrowserViewControllerLens(
-            browserViewControllerState: newState,
-            homepageSearchBarState: SearchBarState(windowUUID: .XCTestDefaultUUID)
+            homepageSearchBarState: SearchBarState(windowUUID: .XCTestDefaultUUID),
+            isAddressBarMinimized: false,
+            isCenterSearchEmbeddedInHomepage: false
         )
         subject.newState(state: lens)
 
@@ -425,7 +423,9 @@ class BrowserViewControllerTests: XCTestCase, StoreTestUtility {
         )
         let lens = BrowserViewControllerLens(
             browserViewControllerState: newState,
-            homepageSearchBarState: SearchBarState(windowUUID: .XCTestDefaultUUID)
+            homepageSearchBarState: SearchBarState(windowUUID: .XCTestDefaultUUID),
+            isAddressBarMinimized: false,
+            isCenterSearchEmbeddedInHomepage: false
         )
         subject.newState(state: lens)
 
@@ -454,7 +454,9 @@ class BrowserViewControllerTests: XCTestCase, StoreTestUtility {
         )
         let lens = BrowserViewControllerLens(
             browserViewControllerState: newState,
-            homepageSearchBarState: SearchBarState(windowUUID: .XCTestDefaultUUID)
+            homepageSearchBarState: SearchBarState(windowUUID: .XCTestDefaultUUID),
+            isAddressBarMinimized: false,
+            isCenterSearchEmbeddedInHomepage: false
         )
         subject.newState(state: lens)
 
@@ -482,7 +484,9 @@ class BrowserViewControllerTests: XCTestCase, StoreTestUtility {
         )
         let lens = BrowserViewControllerLens(
             browserViewControllerState: newState,
-            homepageSearchBarState: SearchBarState(windowUUID: .XCTestDefaultUUID)
+            homepageSearchBarState: SearchBarState(windowUUID: .XCTestDefaultUUID),
+            isAddressBarMinimized: false,
+            isCenterSearchEmbeddedInHomepage: false
         )
         subject.newState(state: lens)
 
@@ -511,7 +515,9 @@ class BrowserViewControllerTests: XCTestCase, StoreTestUtility {
         )
         let lens = BrowserViewControllerLens(
             browserViewControllerState: newState,
-            homepageSearchBarState: SearchBarState(windowUUID: .XCTestDefaultUUID)
+            homepageSearchBarState: SearchBarState(windowUUID: .XCTestDefaultUUID),
+            isAddressBarMinimized: false,
+            isCenterSearchEmbeddedInHomepage: false
         )
         subject.newState(state: lens)
 
@@ -611,61 +617,14 @@ class BrowserViewControllerTests: XCTestCase, StoreTestUtility {
             BrowserViewControllerState(windowUUID: .XCTestDefaultUUID), action)
         let lens = BrowserViewControllerLens(
             browserViewControllerState: newState,
-            homepageSearchBarState: SearchBarState(windowUUID: .XCTestDefaultUUID)
+            homepageSearchBarState: SearchBarState(windowUUID: .XCTestDefaultUUID),
+            isAddressBarMinimized: false,
+            isCenterSearchEmbeddedInHomepage: false
         )
         subject.newState(state: lens)
 
         XCTAssertEqual(recordVisitManager.resetVisitCalled, 1)
         XCTAssertNil(recordVisitManager.lastVisitObservation)
-    }
-
-    // MARK: - rebuildNativeErrorPageStateIfNeeded
-
-    func testRebuildNativeErrorPageStateIfNeeded_validWaybackURL_dispatchesReceivedError() {
-        let subject = createSubject()
-        let waybackCode = Int(CFNetworkErrors.cfurlErrorCannotFindHost.rawValue)
-        let errorPageURL = URL(
-            string: "\(InternalURL.baseUrl)/\(InternalURL.Path.errorpage.rawValue)"
-            + "?url=https%3A%2F%2Fexample.com&code=\(waybackCode)"
-        )!
-
-        subject.rebuildNativeErrorPageStateIfNeeded(for: errorPageURL)
-
-        guard let dispatchedAction = mockStore.dispatchedActions.last as? NativeErrorPageAction else {
-            XCTFail("Expected a NativeErrorPageAction to be dispatched")
-            return
-        }
-        XCTAssertEqual(dispatchedAction.actionType as? NativeErrorPageActionType, .receivedError)
-        XCTAssertEqual(dispatchedAction.networkError?.code, waybackCode)
-        XCTAssertEqual(
-            dispatchedAction.networkError?.userInfo[NSURLErrorFailingURLErrorKey] as? URL,
-            URL(string: "https://example.com")
-        )
-    }
-
-    func testRebuildNativeErrorPageStateIfNeeded_missingCodeParam_doesNotDispatch() {
-        let subject = createSubject()
-        let errorPageURL = URL(
-            string: "\(InternalURL.baseUrl)/\(InternalURL.Path.errorpage.rawValue)"
-            + "?url=https%3A%2F%2Fexample.com"
-        )!
-
-        subject.rebuildNativeErrorPageStateIfNeeded(for: errorPageURL)
-
-        XCTAssertTrue(mockStore.dispatchedActions.isEmpty)
-    }
-
-    func testRebuildNativeErrorPageStateIfNeeded_missingURLParam_doesNotDispatch() {
-        let subject = createSubject()
-        let waybackCode = Int(CFNetworkErrors.cfurlErrorCannotFindHost.rawValue)
-        let errorPageURL = URL(
-            string: "\(InternalURL.baseUrl)/\(InternalURL.Path.errorpage.rawValue)"
-            + "?code=\(waybackCode)"
-        )!
-
-        subject.rebuildNativeErrorPageStateIfNeeded(for: errorPageURL)
-
-        XCTAssertTrue(mockStore.dispatchedActions.isEmpty)
     }
 
     // MARK: - ReaderMode
@@ -687,7 +646,9 @@ class BrowserViewControllerTests: XCTestCase, StoreTestUtility {
 
         let lens = BrowserViewControllerLens(
             browserViewControllerState: BrowserViewControllerState(windowUUID: .XCTestDefaultUUID),
-            homepageSearchBarState: SearchBarState(windowUUID: .XCTestDefaultUUID)
+            homepageSearchBarState: SearchBarState(windowUUID: .XCTestDefaultUUID),
+            isAddressBarMinimized: false,
+            isCenterSearchEmbeddedInHomepage: false
         )
         subject.newState(state: lens)
 
@@ -702,7 +663,9 @@ class BrowserViewControllerTests: XCTestCase, StoreTestUtility {
 
         let lens = BrowserViewControllerLens(
             browserViewControllerState: BrowserViewControllerState(windowUUID: .XCTestDefaultUUID),
-            homepageSearchBarState: SearchBarState(windowUUID: .XCTestDefaultUUID)
+            homepageSearchBarState: SearchBarState(windowUUID: .XCTestDefaultUUID),
+            isAddressBarMinimized: false,
+            isCenterSearchEmbeddedInHomepage: false
         )
         subject.newState(state: lens)
 
@@ -850,19 +813,58 @@ class BrowserViewControllerTests: XCTestCase, StoreTestUtility {
         XCTAssertTrue(tab2.tabDelegate === subject)
     }
 
-    // MARK: - UI changes from Redux State updates
+    // MARK: - Center Search tests
 
-    func testSearchBarState_setsCenterSearchVisibility_whenTrue() {
+    func testAddressBarHidden_whenIsShowingCenterSearchBarTrue_forIPhonePortrait() {
         let isShowingCenterSearchBar = true
         let homepageSearchBarState = SearchBarState(
             windowUUID: .XCTestDefaultUUID,
-            isShowingCenterSearchBar: isShowingCenterSearchBar,
-            isHomepageVisible: true
+            isCenterSearchEnabled: isShowingCenterSearchBar,
+            startAnimatingEmbeddedSearchBarToTop: false,
+            startAnimatingEmbeddedToRealAddressBarSwap: false
         )
 
         let lens = BrowserViewControllerLens(
             browserViewControllerState: BrowserViewControllerState(windowUUID: .XCTestDefaultUUID),
-            homepageSearchBarState: homepageSearchBarState
+            homepageSearchBarState: homepageSearchBarState,
+            isAddressBarMinimized: false,
+            isCenterSearchEmbeddedInHomepage: isShowingCenterSearchBar
+        )
+
+        let subject = createSubject()
+
+        // Embed the homepageViewController in the contentContainer to pass the isOrientationCompatibleWithCenterSearch check
+        let homepageViewController = HomepageViewController(
+            windowUUID: .XCTestDefaultUUID,
+            tabManager: MockTabManager(),
+            homepageTabStateStore: HomepageTabStateStore(),
+            overlayManager: MockOverlayModeManager(),
+            statusBarScrollDelegate: MockStatusBarScrollDelegate(),
+            toastContainer: UIView()
+        )
+        // Force a portrait orientation to the homepage (requirement of Center Search experiment)
+        subject.view.bounds = CGRect(x: 0, y: 0, width: 1, height: 2)
+        _ = subject.embedContent(homepageViewController)
+
+        subject.newState(state: lens)
+
+        XCTAssertEqual(subject.addressToolbarContainer.isHidden, isShowingCenterSearchBar)
+    }
+
+    func testAddressBarVisible_whenIsShowingCenterSearchBarFalse_forIPhonePortrait() {
+        let isShowingCenterSearchBar = false
+        let homepageSearchBarState = SearchBarState(
+            windowUUID: .XCTestDefaultUUID,
+            isCenterSearchEnabled: isShowingCenterSearchBar,
+            startAnimatingEmbeddedSearchBarToTop: false,
+            startAnimatingEmbeddedToRealAddressBarSwap: false
+        )
+
+        let lens = BrowserViewControllerLens(
+            browserViewControllerState: BrowserViewControllerState(windowUUID: .XCTestDefaultUUID),
+            homepageSearchBarState: homepageSearchBarState,
+            isAddressBarMinimized: false,
+            isCenterSearchEmbeddedInHomepage: false
         )
 
         let subject = createSubject()
@@ -872,35 +874,59 @@ class BrowserViewControllerTests: XCTestCase, StoreTestUtility {
         XCTAssertEqual(subject.addressToolbarContainer.isHidden, isShowingCenterSearchBar)
     }
 
-    func testSearchBarState_setsCenterSearchVisibility_whenFalse() {
-        let isShowingCenterSearchBar = false
-        let homepageSearchBarState = SearchBarState(
-            windowUUID: .XCTestDefaultUUID,
-            isShowingCenterSearchBar: isShowingCenterSearchBar,
-            isHomepageVisible: true
-        )
-
-        let lens = BrowserViewControllerLens(
-            browserViewControllerState: BrowserViewControllerState(windowUUID: .XCTestDefaultUUID),
-            homepageSearchBarState: homepageSearchBarState
-        )
+    func testCenterSearchAnimation_partTwoCrossfadeAnimation_finishesAndFiresAction() {
+        let expectedAction = HomepageModernAction.didFinishAnimatingEmbeddedToRealAddressBarSwap
 
         let subject = createSubject()
 
+        let initialSearchBarState = SearchBarState(
+            windowUUID: .XCTestDefaultUUID,
+            isCenterSearchEnabled: true,
+            startAnimatingEmbeddedSearchBarToTop: false,
+            startAnimatingEmbeddedToRealAddressBarSwap: true // Fires part two of 2-part animation (crossfade animation)
+        )
+        let initialBVCState = BrowserViewControllerState(windowUUID: .DefaultUITestingUUID)
+
+        let lens = BrowserViewControllerLens(
+            browserViewControllerState: initialBVCState,
+            homepageSearchBarState: initialSearchBarState,
+            isAddressBarMinimized: false,
+            isCenterSearchEmbeddedInHomepage: true
+        )
+
+        let expectation = XCTestExpectation(description: "Fired action after second part of animation completed")
+        mockStore.dispatchCalledWith = { withModernAction in
+            guard case HomepageModernAction.didFinishAnimatingEmbeddedToRealAddressBarSwap = withModernAction else {
+                return
+            }
+            expectation.fulfill()
+        }
+
         subject.newState(state: lens)
 
-        XCTAssertEqual(subject.addressToolbarContainer.isHidden, isShowingCenterSearchBar)
+        wait(for: [expectation], timeout: 3)
+
+        let filteredActions = mockStore.dispatchedModernActions
+            .compactMap { $0 as? HomepageModernAction }
+            .filter {
+                if case .didFinishAnimatingEmbeddedToRealAddressBarSwap = $0 { return true }
+                return false
+            }
+
+        XCTAssertEqual(filteredActions, [expectedAction])
     }
 
     // MARK: - Private
 
     private func createSubject(gleanWrapper: GleanWrapper = DefaultGleanWrapper(),
+                               summarizerNimbusUtils: SummarizerNimbusUtils = DefaultSummarizerNimbusUtils(),
                                file: StaticString = #filePath,
                                line: UInt = #line) -> BrowserViewController {
         let subject = BrowserViewController(profile: profile,
                                             tabManager: tabManager,
                                             gleanWrapper: gleanWrapper,
                                             appStartupTelemetry: appStartupTelemetry,
+                                            summarizerNimbusUtils: summarizerNimbusUtils,
                                             recordVisitManager: recordVisitManager)
         screenshotHelper = MockScreenshotHelper(controller: subject)
         subject.screenshotHelper = screenshotHelper
@@ -958,6 +984,9 @@ class BrowserViewControllerTests: XCTestCase, StoreTestUtility {
 
     /// We need to set up the state for the homepage search bar in order to test method that relies on this state.
     func setupStoreForSearchBar() {
+        let initialBrowserViewControllerState = BrowserViewControllerState(
+            windowUUID: .XCTestDefaultUUID
+        )
         let initialHomepageState = HomepageState
             .reducer.legacyReducer(
                 HomepageState(windowUUID: .XCTestDefaultUUID),
@@ -966,25 +995,14 @@ class BrowserViewControllerTests: XCTestCase, StoreTestUtility {
                     actionType: HomepageActionType.viewWillAppear
                 )
             )
-        let newHomepageState = HomepageState
-            .reducer.legacyReducer(
-                initialHomepageState,
-                HomepageAction(
-                    isCenterSearchEnabled: true,
-                    windowUUID: .XCTestDefaultUUID,
-                    actionType: HomepageMiddlewareActionType.configuredSearchBar
-                )
-            )
         mockStore = MockStoreForMiddleware(state: AppState(
             presentedComponents: PresentedComponentsState(
                 components: [
                     .browserViewController(
-                        BrowserViewControllerState(
-                            windowUUID: .XCTestDefaultUUID
-                        )
+                        initialBrowserViewControllerState
                     ),
                     .homepage(
-                        newHomepageState
+                        initialHomepageState
                     )
                 ]
             )

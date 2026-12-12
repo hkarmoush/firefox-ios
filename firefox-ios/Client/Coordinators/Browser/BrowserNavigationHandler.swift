@@ -148,6 +148,13 @@ protocol BrowserNavigationHandler: AnyObject, QRCodeNavigationHandler {
     @MainActor
     func showVPNConnectionFailedAlert()
 
+    /// Shows the alert for a failed VPN reconnect at launch. Browsing stays blocked until an option is picked.
+    @MainActor
+    func showVPNLaunchReconnectFailedAlert()
+
+    @MainActor
+    func presentVPNSettings()
+
     @MainActor
     func searchGoogleLens(with image: UIImage,
                           source: GoogleLensTelemetry.Source,
@@ -166,7 +173,7 @@ protocol BrowserNavigationHandler: AnyObject, QRCodeNavigationHandler {
     func showTermsOfUse(context: TriggerContext)
 
     @MainActor
-    func showCertificatesFromErrorPage(errorPageURL: URL, originalURL: URL, title: String)
+    func showCertificatesFromErrorPage(errorPageURL: URL, originalURL: URL)
 
     @MainActor
     func openLearnMoreFromNativeErrorPage(url: URL)

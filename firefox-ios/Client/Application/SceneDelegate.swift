@@ -223,6 +223,15 @@ class SceneDelegate: UIResponder,
            let userInfo = notification.request.content.userInfo[sentTabsKey] as? [[String: Any]] {
             handleConnectionOptionsSentTabs(userInfo)
         }
+
+        // Lets UI tests and verification launch straight into a URL. Opening it from outside the app
+        // instead can be interrupted by the system's "Open in" prompt.
+        if let testAppDelegate = UIApplication.shared.delegate as? UITestAppDelegate {
+            for url in testAppDelegate.takeLaunchURLs() {
+                guard let route = routeBuilder.makeRoute(url: url) else { continue }
+                handle(route: route)
+            }
+        }
     }
 
     private func handleConnectionOptionsSentTabs(_ userInfo: [[String: Any]]) {
@@ -245,8 +254,14 @@ class SceneDelegate: UIResponder,
         logger.log("Scene coordinator will handle a route", level: .info, category: .coordinator)
         sessionManager.launchSessionProvider.openedFromExternalSource = true
 
+        // Deeplinks also wait while the VPN reconnects at launch, so they load through the proxy.
+        // Tabs restore only after the reconnect, so wait for them too or the restored selected tab replaces the deeplink.
+        let vpnReconnectEvents: [AppEvent] = AppEventQueue.activityIsInProgress(.vpnReconnect)
+            ? [.vpnReconnect, .tabRestoration(sceneCoordinator.windowUUID)]
+            : []
+
         if isDeeplinkOptimizationRefactorEnabled {
-            AppEventQueue.wait(for: [.startupFlowComplete]) { [weak self] in
+            AppEventQueue.wait(for: [.startupFlowComplete] + vpnReconnectEvents) { [weak self] in
                 ensureMainThread {
                     self?.logger.log("Start up flow done, will handle route",
                                      level: .info,
@@ -258,7 +273,7 @@ class SceneDelegate: UIResponder,
         } else {
             AppEventQueue.wait(for: [.startupFlowComplete,
                                      .tabRestoration(sceneCoordinator.windowUUID)
-                                    ]) { [weak self] in
+                                    ] + vpnReconnectEvents) { [weak self] in
                 ensureMainThread {
                     self?.logger.log("Start up flow and restoration done, will handle route",
                                      level: .info,

@@ -4,6 +4,7 @@
 
 import BrowserKit
 import Common
+import Glean
 import TestKit
 import WebDataTransfer
 import XCTest
@@ -13,25 +14,33 @@ import XCTest
 @MainActor
 final class BrowserDataImportHandlerTests: XCTestCase {
     private var logger: MockLogger!
+    private var gleanWrapper: MockGleanWrapper!
 
     override func setUp() async throws {
         try await super.setUp()
+        DependencyHelperMock().bootstrapDependencies()
         logger = MockLogger()
+        gleanWrapper = MockGleanWrapper()
     }
 
     override func tearDown() async throws {
         logger = nil
+        gleanWrapper = nil
+        DependencyHelperMock().reset()
         try await super.tearDown()
     }
 
-    func testReceiveImport_activityWithoutToken_logsWarning() throws {
+    func testReceiveImport_activityWithoutToken_logsFatal() throws {
         guard #available(iOS 26.4, *) else { throw XCTSkip("Requires iOS 26.4") }
-        let subject = BrowserDataImportHandler(windowScene: try windowScene(), logger: logger)
+        let importer = MockBrowserDataImporter(result: nil)
+        let subject = makeSubject(importer: importer)
 
-        subject.receiveImport(from: NSUserActivity(activityType: "BEBrowserDataExchangeImportActivity"))
+        let task = subject.receiveImport(from: NSUserActivity(activityType: "BEBrowserDataExchangeImportActivity"))
 
+        XCTAssertNil(task)
+        XCTAssertTrue(importer.receivedTokens.isEmpty)
         XCTAssertEqual(logger.savedMessage, "Browser data import activity has no valid token")
-        XCTAssertEqual(logger.savedLevel, .warning)
+        XCTAssertEqual(logger.savedLevel, .fatal)
     }
 
     func testReceiveImport_activityWithToken_importsWithThatTokenAndLogsOutcome() async throws {
@@ -40,7 +49,7 @@ final class BrowserDataImportHandlerTests: XCTestCase {
         let importer = MockBrowserDataImporter(
             result: BrowserTransferResult(apiCompleted: true, outcome: .success, recordCount: 0)
         )
-        let subject = BrowserDataImportHandler(importer: importer, logger: logger)
+        let subject = makeSubject(importer: importer)
 
         await subject.receiveImport(from: importActivity(token: token))?.value
 
@@ -49,10 +58,58 @@ final class BrowserDataImportHandlerTests: XCTestCase {
         XCTAssertEqual(logger.savedLevel, .info)
     }
 
+    func testReceiveImport_failedImport_logsFatalWithReason() async throws {
+        guard #available(iOS 26.4, *) else { throw XCTSkip("Requires iOS 26.4") }
+        let importer = MockBrowserDataImporter(
+            result: BrowserTransferResult(apiCompleted: true, outcome: .failure(.savingFailed), recordCount: 0)
+        )
+        let subject = makeSubject(importer: importer)
+
+        await subject.receiveImport(from: importActivity(token: UUID()))?.value
+
+        XCTAssertEqual(logger.savedMessage, "Browser data import failed: savingFailed")
+        XCTAssertEqual(logger.savedLevel, .fatal)
+    }
+
+    func testReceiveImport_successfulImport_recordsImportSuccessful() async throws {
+        guard #available(iOS 26.4, *) else { throw XCTSkip("Requires iOS 26.4") }
+        let importer = MockBrowserDataImporter(
+            result: BrowserTransferResult(apiCompleted: true, outcome: .success, recordCount: 1)
+        )
+        let subject = makeSubject(importer: importer)
+
+        await subject.receiveImport(from: importActivity(token: UUID()))?.value
+
+        let savedMetric = try XCTUnwrap(gleanWrapper.savedEvents.first as? EventMetricType<NoExtras>)
+        XCTAssert(savedMetric === GleanMetrics.BrowserDataTransfer.importSuccessful)
+        XCTAssertEqual(gleanWrapper.recordEventNoExtraCalled, 1)
+    }
+
+    func testReceiveImport_failedImportAfterAPICompletion_recordsNothing() async throws {
+        guard #available(iOS 26.4, *) else { throw XCTSkip("Requires iOS 26.4") }
+        let importer = MockBrowserDataImporter(
+            result: BrowserTransferResult(apiCompleted: true, outcome: .failure(.savingFailed), recordCount: 0)
+        )
+        let subject = makeSubject(importer: importer)
+
+        await subject.receiveImport(from: importActivity(token: UUID()))?.value
+
+        XCTAssertTrue(gleanWrapper.savedEvents.isEmpty)
+    }
+
+    func testReceiveImport_cancelledImport_recordsNothing() async throws {
+        guard #available(iOS 26.4, *) else { throw XCTSkip("Requires iOS 26.4") }
+        let subject = makeSubject(importer: MockBrowserDataImporter(result: nil))
+
+        await subject.receiveImport(from: importActivity(token: UUID()))?.value
+
+        XCTAssertTrue(gleanWrapper.savedEvents.isEmpty)
+    }
+
     func testReceiveImport_cancelledImport_logsNothing() async throws {
         guard #available(iOS 26.4, *) else { throw XCTSkip("Requires iOS 26.4") }
         let importer = MockBrowserDataImporter(result: nil)
-        let subject = BrowserDataImportHandler(importer: importer, logger: logger)
+        let subject = makeSubject(importer: importer)
 
         await subject.receiveImport(from: importActivity(token: UUID()))?.value
 
@@ -60,15 +117,44 @@ final class BrowserDataImportHandlerTests: XCTestCase {
         XCTAssertNil(logger.savedMessage)
     }
 
-    func testActivityHandler_availableActivitiesInWindowScene_areConsumedWithoutBeingIgnored() throws {
+    func testStartImport_available_requestsImport() async throws {
+        guard #available(iOS 26.4, *) else { throw XCTSkip("Requires iOS 26.4") }
+        let importer = MockBrowserDataImporter(result: nil)
+        let requested = expectation(description: "import requested")
+        importer.onRequestImport = { requested.fulfill() }
+        let subject = makeSubject(importer: importer)
+
+        subject.startImport()
+
+        await fulfillment(of: [requested], timeout: 1)
+        XCTAssertEqual(importer.requestImportCount, 1)
+    }
+
+    func testStartImport_unavailable_doesNotRequestImport() async throws {
+        guard #available(iOS 26.4, *) else { throw XCTSkip("Requires iOS 26.4") }
+        let importer = MockBrowserDataImporter(result: nil)
+        let subject = makeSubject(importer: importer, availability: availability(isImportEnabled: false))
+
+        subject.startImport()
+
+        XCTAssertEqual(importer.requestImportCount, 0)
+    }
+
+    func testActivityHandler_exportActivityInWindowScene_isConsumedWithoutBeingIgnored() throws {
         guard #available(iOS 26.4, *) else { throw XCTSkip("Requires iOS 26.4") }
         let scene = try windowScene()
         let subject = BrowserDataTransferActivityHandler(availability: availability(), logger: logger)
 
-        XCTAssertTrue(subject.handle(NSUserActivity(activityType: "BEBrowserDataExchangeImportActivity"), in: scene))
-        XCTAssertTrue(subject.handle(NSUserActivity(activityType: "BEBrowserDataExchangeImportActivity"), in: scene))
         XCTAssertTrue(subject.handle(NSUserActivity(activityType: "BEBrowserDataExchangeExportActivity"), in: scene))
         XCTAssertNil(logger.savedMessage)
+    }
+
+    func testActivityHandler_importHandler_isReusedForTheScene() throws {
+        guard #available(iOS 26.4, *) else { throw XCTSkip("Requires iOS 26.4") }
+        let scene = try windowScene()
+        let subject = BrowserDataTransferActivityHandler(availability: availability(), logger: logger)
+
+        XCTAssertTrue(subject.importHandler(for: scene) === subject.importHandler(for: scene))
     }
 
     @available(iOS 26.4, *)
@@ -78,13 +164,28 @@ final class BrowserDataImportHandlerTests: XCTestCase {
         return activity
     }
 
+    @available(iOS 26.4, *)
+    private func makeSubject(
+        importer: MockBrowserDataImporter,
+        availability: BrowserDataTransferAvailability? = nil
+    ) -> BrowserDataImportHandler {
+        return BrowserDataImportHandler(
+            importer: importer,
+            windowScene: nil,
+            profile: makeProfile(),
+            availability: availability ?? self.availability(),
+            telemetry: BrowserDataImportTelemetry(gleanWrapper: gleanWrapper),
+            logger: logger
+        )
+    }
+
     private func windowScene() throws -> UIWindowScene {
         return try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
     }
 
-    private func availability() -> BrowserDataTransferAvailability {
+    private func availability(isImportEnabled: Bool = true) -> BrowserDataTransferAvailability {
         let featureFlags = MockNimbusFeatureFlags()
-        featureFlags.enabledFlags = [.browserDataImport, .browserDataExport]
+        featureFlags.enabledFlags = isImportEnabled ? [.browserDataImport, .browserDataExport] : [.browserDataExport]
         return BrowserDataTransferAvailability(
             featureFlags: featureFlags,
             isOperatingSystemSupported: true,
@@ -103,12 +204,23 @@ final class BrowserDataImportHandlerTests: XCTestCase {
 private final class MockBrowserDataImporter: BrowserDataImporting {
     private let result: BrowserTransferResult?
     private(set) var receivedTokens: [UUID] = []
+    private(set) var requestImportCount = 0
+    var onRequestImport: (() -> Void)?
 
     init(result: BrowserTransferResult?) {
         self.result = result
     }
 
-    func importData(token: UUID, onAPICompletion: @escaping @Sendable () -> Void) async -> BrowserTransferResult? {
+    func requestImport() async {
+        requestImportCount += 1
+        onRequestImport?()
+    }
+
+    func importData(
+        token: UUID,
+        bookmarkStorage: BrowserDataBookmarkImportStorage,
+        historyStorage: BrowserDataHistoryImportStorage
+    ) async -> BrowserTransferResult? {
         receivedTokens.append(token)
         return result
     }
